@@ -1,0 +1,5 @@
+these cs files works on .net framework 4.x and requires no nuget:
+my json lib that is most usable "https://raw.githubusercontent.com/JassSidhu412/html-project/main/CSharp/Json.cs"
+my webp works for webp images "https://raw.githubusercontent.com/JassSidhu412/html-project/main/CSharp/Webp.cs"
+my webp works for svg images "https://raw.githubusercontent.com/JassSidhu412/html-project/main/CSharp/Svg.cs"
+my webp works for icons "https://raw.githubusercontent.com/JassSidhu412/html-project/main/CSharp/WinIcon.cs"
