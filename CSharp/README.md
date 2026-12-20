@@ -17,4 +17,4 @@ references each file needs:
   WinIcon.cs  System, System.Core, System.Drawing                    (+ WindowsBase, PresentationCore unless /define:NOWPF)
   Zip.cs      System, System.Core                                    (.NET Framework 4.5+)
 
-ImageViewer.cs + build.bat is only a sample WPF app that uses Svg.cs, Webp.cs, WinIcon.cs and Json.cs.
+Note: Don't use my Zip.cs(use built-in net frameworl 4.5's unstead) unless it's necessary to use password or 7z.
