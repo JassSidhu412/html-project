@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Our herd</title>
+<style>
+body{margin:0;background:#eef1ea;color:#22301f;font:15px Segoe UI,sans-serif}
+header{background:#1f4d3a;color:#fff;padding:16px}h1{margin:0 0 8px;font-family:Georgia,serif}
+input,select{padding:7px;margin-right:6px}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;padding:16px}
+article{background:#fff;border-radius:10px;padding:15px;border-left:5px solid #e9a23b}article.Buffalo{border-color:#3b4a57}
+h2{margin:0;color:#1f4d3a}p{margin:4px 0}
+.bar{height:12px;background:#e1e6dc;border-radius:6px;overflow:hidden;margin-top:10px}.bar i{display:block;height:100%}
+.stamp{display:inline-block;border:3px solid #b3261e;color:#b3261e;font-weight:900;padding:2px 8px;transform:rotate(-6deg);margin:8px 0}
+summary{cursor:pointer;margin-top:8px}
+</style></head><body>
+<header><h1>Our herd</h1><input id="q" placeholder="Search by name"><select id="f"><option>All</option><option>Cow</option><option>Buffalo</option><option>Pregnant</option><option>Heifer</option><option>Lactating</option><option>Dry</option><option>Sold</option><option>Died</option></select></header>
+<main id="list">Loading…</main>
+<script>
+const URL_="https://raw.githubusercontent.com/JassSidhu412/html-project/main/cattle.json";
+const esc=s=>String(s||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const day=s=>{const[y,m,d]=s.split("-").map(Number);return new Date(y,m-1,d)};
+const show=s=>day(s).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"});
+function dueDate(a){const s=day(a.InsemDate),n=a.Type==="Buffalo"?10:9,
+ last=new Date(s.getFullYear(),s.getMonth()+n+1,0).getDate();
+ return new Date(s.getFullYear(),s.getMonth()+n,Math.min(s.getDate(),last))}
+function card(a){let h=`<article class="${esc(a.Type)}"><h2>${esc(a.Name)}</h2><p>${esc(a.Type)}, ${esc(a.Status)}${a.Dob?", born "+show(a.Dob):""}</p>`;
+ if(a.Mother)h+=`<p>Mother: ${esc(a.Mother)}</p>`;if(a.Note)h+=`<p>${esc(a.Note)}</p>`;
+ if(a.InsemDate){const now=new Date();now.setHours(0,0,0,0);const s=day(a.InsemDate),d=dueDate(a),
+  p=Math.max(0,Math.min(1,(now-s)/(d-s))),left=Math.round((d-now)/864e5);
+  h+=`<div class="bar"><i style="width:${p*100}%;background:hsl(${125*(1-p)},65%,42%)"></i></div><p>Due ${d.toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"})}, ${left>0?left+" days left":left===0?"today":"overdue "+-left+" days"}</p>`;
+  if(a.Confirmed)h+=`<span class="stamp">✔ 100% PREGNANT</span>`}
+ h+=`<details><summary>Details and history</summary>`;
+ if(a.InsemDate)h+=`<p>Inseminated: ${show(a.InsemDate)}<br>Bull / straw: ${esc(a.Bull)}<br>Vet: ${esc(a.Vet)}<br>Notes: ${esc(a.InsemNotes)}</p>`;
+ return h+(a.History||[]).map(x=>`<p>${esc(x)}</p>`).join("")+"</details></article>"}
+let herd=[];
+function draw(){const t=q.value.toLowerCase(),v=f.value;
+ list.innerHTML=herd.filter(a=>a.Name.toLowerCase().includes(t)&&(v==="All"||a.Type===v||a.Status===v||v==="Pregnant"&&a.InsemDate))
+ .sort((a,b)=>(a.InsemDate?dueDate(a):9e15)-(b.InsemDate?dueDate(b):9e15)).map(card).join("")||"No animals to show."}
+q.oninput=f.onchange=draw;
+fetch(URL_+"?t="+Date.now()).then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(j=>{herd=j.Animals;draw()})
+.catch(e=>list.textContent="Could not load the herd ("+e.message+"). Save to GitHub from the app first, then reload.");
+</script></body></html>
