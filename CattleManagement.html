@@ -47,4 +47,5 @@ list.onclick=e=>{const c=e.target.closest(".card");if(!c)return;const a=shown[c.
 q.oninput=draw;
 fetch(URL_+"?t="+Date.now()).then(r=>{if(!r.ok)throw Error(r.status);return r.json()}).then(j=>{herd=j.Animals;draw()})
 .catch(e=>list.textContent="Could not load the herd ("+e.message+"). Save to GitHub from the app first, then reload.");
+document.body.getElementsByTagName('aside')[0].remove();
 </script></body></html>
