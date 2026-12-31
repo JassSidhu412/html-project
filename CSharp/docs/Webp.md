@@ -105,3 +105,9 @@ using ImageLib;
 using (Webp w = Webp.FromFile("a.webp")) { Bitmap b = w.ToBitmap(); }   // file locked until Dispose
 new Bitmap("a.png").SaveWebp("a.webp");
 ```
+```
+bmp.SaveWebpLossy("out.webp", 80);                  // quality 0..100
+Webp.SaveLossy(bmp, "out.webp", 80);                // same thing
+byte[] data = Webp.EncodeLossy(bmp, 80);
+Webp.Save(bmp, "out.webp", new WebpOptions { Lossy = true, Quality = 80 });
+```
