@@ -1,4 +1,4 @@
-// Webp.cs - WebP decoder (lossy+lossless+alpha+animation) and lossless encoder for .NET Framework 4.x
+// Webp.cs - WebP decoder (lossy+lossless+alpha+animation) and lossy/lossless encoder for .NET Framework 4.x
 // No NuGet / native dependencies. Compile with /define:NOWPF to drop the WPF interop.
 // Lossy (VP8) probability and quantiser tables come from libwebp (BSD-3-Clause, Copyright 2010 Google Inc.).
 using System;
@@ -34,12 +34,16 @@ namespace ImageLib
     {
         /// <summary>0 (fast) .. 9 (smallest). Controls LZ77 search depth.</summary>
         public int Effort = 4;
+        /// <summary>True = save as lossy VP8 (alpha is kept losslessly). Default is lossless.</summary>
+        public bool Lossy = false;
+        /// <summary>Lossy quality 0 (smallest) .. 100 (best). Ignored for lossless.</summary>
+        public int Quality = 75;
         /// <summary>Animation loop count, 0 = infinite.</summary>
         public int LoopCount = 0;
     }
 
     /// <summary>
-    /// WebP decoder (lossy VP8 + lossless VP8L + alpha + animation) and lossless encoder.
+    /// WebP decoder (lossy VP8 + lossless VP8L + alpha + animation) and lossy/lossless encoder.
     /// No dependencies except System.Drawing (and WPF when NOWPF is not defined).
     /// Like System.Drawing.Bitmap, FromFile(path) keeps the file open (locked for writing)
     /// after reading only the header; call Dispose() to release it. FromFile(path,false) reads
@@ -336,7 +340,7 @@ namespace ImageLib
             return px;
         }
 
-        // ------------------------------------------------------------------ encoding (lossless)
+        // ------------------------------------------------------------------ encoding
         public static byte[] Encode(Bitmap bmp) { return Encode(bmp, null); }
         public static byte[] Encode(Bitmap bmp, WebpOptions opt)
         { return EncodeArgb(BitmapToArgb(bmp), bmp.Width, bmp.Height, opt); }
@@ -345,16 +349,25 @@ namespace ImageLib
         {
             if (opt == null) opt = new WebpOptions();
             if (w < 1 || h < 1 || w > 16383 || h > 16383) throw new ArgumentException("WebP size must be 1..16383.");
-            bool alpha; byte[] ll = WebpVp8lEnc.Encode(argb, w, h, opt.Effort, out alpha);
+            byte[] alph = null, image;
+            if (opt.Lossy) image = WebpVp8.Encode(argb, w, h, opt.Quality, opt.Effort, out alph);
+            else { bool a; image = WebpVp8lEnc.Encode(argb, w, h, opt.Effort, out a); }
             MemoryStream ms = new MemoryStream();
             BinaryWriter bw = new BinaryWriter(ms);
             bw.Write(0x46464952); bw.Write(0); bw.Write(0x50424557);
-            WriteChunk(bw, "VP8L", ll);
+            if (alph != null)
+            {
+                byte[] vp8x = new byte[10]; vp8x[0] = 0x10; // alpha
+                Put24(vp8x, 4, w - 1); Put24(vp8x, 7, h - 1);
+                WriteChunk(bw, "VP8X", vp8x);
+                WriteChunk(bw, "ALPH", alph);
+            }
+            WriteChunk(bw, opt.Lossy ? "VP8 " : "VP8L", image);
             long end = ms.Position; ms.Position = 4; bw.Write((int)(end - 8)); bw.Flush();
             return ms.ToArray();
         }
 
-        /// <summary>Encodes an animation (lossless frames, full canvas). Durations in ms.</summary>
+        /// <summary>Encodes an animation (lossy or lossless frames, full canvas). Durations in ms.</summary>
         public static byte[] EncodeAnimated(IList<Bitmap> frames, IList<int> durationsMs, WebpOptions opt)
         {
             if (frames == null || frames.Count == 0) throw new ArgumentException("No frames.");
@@ -374,13 +387,17 @@ namespace ImageLib
                 int[] px = BitmapToArgb(f);
                 int fw = f.Width, fh = f.Height;
                 if (fw != w || fh != h) { using (Bitmap t = new Bitmap(w, h, PixelFormat.Format32bppArgb)) { using (Graphics g = Graphics.FromImage(t)) g.DrawImage(f, 0, 0, w, h); px = BitmapToArgb(t); } }
-                bool a; byte[] ll = WebpVp8lEnc.Encode(px, w, h, opt.Effort, out a);
+                byte[] alph = null, image;
+                if (opt.Lossy) image = WebpVp8.Encode(px, w, h, opt.Quality, opt.Effort, out alph);
+                else { bool a; image = WebpVp8lEnc.Encode(px, w, h, opt.Effort, out a); }
                 MemoryStream sub = new MemoryStream(); BinaryWriter sw = new BinaryWriter(sub);
                 byte[] hd = new byte[16];
                 Put24(hd, 6, w - 1); Put24(hd, 9, h - 1);
                 int dur = (durationsMs != null && i < durationsMs.Count) ? Math.Max(0, durationsMs[i]) : 100;
                 Put24(hd, 12, dur); hd[15] = 2; // no blend, no dispose
-                sw.Write(hd); WriteChunk(sw, "VP8L", ll); sw.Flush();
+                sw.Write(hd);
+                if (alph != null) WriteChunk(sw, "ALPH", alph);
+                WriteChunk(sw, opt.Lossy ? "VP8 " : "VP8L", image); sw.Flush();
                 WriteChunk(bw, "ANMF", sub.ToArray());
             }
             long end = ms.Position; ms.Position = 4; bw.Write((int)(end - 8)); bw.Flush();
@@ -407,6 +424,12 @@ namespace ImageLib
             else data = Encode(bmp, opt);
             File.WriteAllBytes(filename, data);
         }
+
+        /// <summary>Saves as lossy WebP. quality: 0..100. Animated GIF becomes animated WebP.</summary>
+        public static void SaveLossy(Bitmap bmp, string filename, int quality)
+        { Save(bmp, filename, new WebpOptions { Lossy = true, Quality = quality }); }
+        public static byte[] EncodeLossy(Bitmap bmp, int quality)
+        { return Encode(bmp, new WebpOptions { Lossy = true, Quality = quality }); }
 
         /// <summary>Multi-frame GDI+ images (animated GIF) -> list of frame copies.</summary>
         static bool ExtractAnimation(Bitmap bmp, out Bitmap[] frames, out int[] durations)
@@ -482,6 +505,7 @@ namespace ImageLib
         /// <summary>Saves as WebP (lossless). Multi-frame images (animated GIF) are saved as animated WebP.</summary>
         public static void SaveWebp(this Bitmap bmp, string filename) { Webp.Save(bmp, filename, null); }
         public static void SaveWebp(this Bitmap bmp, string filename, WebpOptions options) { Webp.Save(bmp, filename, options); }
+        public static void SaveWebpLossy(this Bitmap bmp, string filename, int quality) { Webp.SaveLossy(bmp, filename, quality); }
         public static void SaveWebp(this Bitmap bmp, Stream stream)
         {
             byte[] d = Webp.Encode(bmp); stream.Write(d, 0, d.Length);
@@ -494,6 +518,8 @@ namespace ImageLib
         public static void SaveWebp(this IList<Bitmap> frames, string filename, IList<int> durationsMs, WebpOptions options)
         { File.WriteAllBytes(filename, Webp.EncodeAnimated(frames, durationsMs, options)); }
 #if !NOWPF
+        public static void SaveWebpLossy(this System.Windows.Media.Imaging.BitmapSource image, string filename, int quality)
+        { File.WriteAllBytes(filename, Webp.Encode(image, new WebpOptions { Lossy = true, Quality = quality })); }
         public static void SaveWebp(this System.Windows.Media.Imaging.BitmapSource image, string filename)
         { File.WriteAllBytes(filename, Webp.Encode(image, null)); }
         public static void SaveWebp(this IList<System.Windows.Media.Imaging.BitmapSource> frames, string filename, int frameDurationMs)
@@ -908,7 +934,7 @@ namespace ImageLib
     // ====================================================================== VP8 (lossy) decoder
     // Port of the VP8 key-frame decoding algorithm (RFC 6386). Probability / quantiser tables
     // are taken from libwebp (BSD-3-Clause, Copyright Google Inc.).
-    internal static class WebpVp8
+    internal static partial class WebpVp8
     {
         const int BPS = 32;
         const int YOFF = BPS * 1 + 8;
@@ -1562,6 +1588,560 @@ namespace ImageLib
                 tl = t; l = uv;
             }
             if ((len & 1) == 0) { top[len - 1] = (3 * tl + l + 2) >> 2; bot[len - 1] = (3 * l + tl + 2) >> 2; }
+        }
+    }
+
+    // ====================================================================== VP8 (lossy) encoder
+    // Key frames only. Full 16x16, 4x4 and chroma intra mode search with rate/distortion
+    // decisions and per-image adapted coefficient probabilities.
+    internal static partial class WebpVp8
+    {
+        sealed class BoolWriter
+        {
+            byte[] buf = new byte[1 << 16]; int len; uint bottom; int range = 255, bitCount = 24;
+            public int Length { get { return len; } }
+            void Out(byte b) { if (len == buf.Length) Array.Resize(ref buf, len * 2); buf[len++] = b; }
+            void Carry() { int i = len - 1; while (i >= 0 && buf[i] == 255) buf[i--] = 0; if (i >= 0) buf[i]++; }
+            public void Put(int bit, int prob)
+            {
+                int split = 1 + (((range - 1) * prob) >> 8);
+                if (bit != 0) { bottom += (uint)split; range -= split; } else range = split;
+                while (range < 128)
+                {
+                    range <<= 1;
+                    if ((bottom & 0x80000000u) != 0) Carry();
+                    bottom <<= 1;
+                    if (--bitCount == 0) { Out((byte)(bottom >> 24)); bottom &= 0xffffffu; bitCount = 8; }
+                }
+            }
+            public void Bits(int v, int n) { while (n-- > 0) Put((v >> n) & 1, 128); }
+            public byte[] Finish() { for (int i = 0; i < 32; i++) Put(0, 128); byte[] r = new byte[len]; Buffer.BlockCopy(buf, 0, r, 0, len); return r; }
+        }
+
+        /// <summary>Receives coefficient tokens: estimates their cost, counts them or writes them.</summary>
+        sealed class Sink
+        {
+            public byte[] P; public int[] Count; public BoolWriter Out; public double Cost;
+            public void T(int i, int bit)
+            {
+                if (Out != null) Out.Put(bit, P[i]);
+                else if (Count != null) Count[i * 2 + bit]++;
+                else Cost += BitCost[bit == 0 ? P[i] : 256 - P[i]];
+            }
+            public void Fixed(int bit, int prob)
+            {
+                if (Out != null) Out.Put(bit, prob);
+                else if (Count == null) Cost += BitCost[bit == 0 ? prob : 256 - prob];
+            }
+        }
+
+        static readonly double[] BitCost = MakeBitCost();
+        static double[] MakeBitCost()
+        {
+            double[] c = new double[257];
+            for (int i = 0; i <= 256; i++) c[i] = -Math.Log(Math.Max(i, 1) / 256.0, 2);
+            return c;
+        }
+
+        /// <summary>Writes one 4x4 block of levels (natural order). Returns 1 if it is non-empty.</summary>
+        static int PutBlock(Sink s, int type, int ctx, int first, int[] lv, int off)
+        {
+            int eob = first;
+            for (int i = 15; i >= first; i--) if (lv[off + Zigzag[i]] != 0) { eob = i + 1; break; }
+            int n = first;
+            int pi = ((type * 8 + Bands[n]) * 3 + ctx) * 11;
+            if (eob == first) { s.T(pi, 0); return 0; }
+            s.T(pi, 1);
+            while (true)
+            {
+                int c = lv[off + Zigzag[n]];
+                while (c == 0)
+                {
+                    s.T(pi + 1, 0);
+                    pi = (type * 8 + Bands[++n]) * 33;
+                    c = lv[off + Zigzag[n]];
+                }
+                s.T(pi + 1, 1);
+                int v = c < 0 ? -c : c;
+                int next = (type * 8 + Bands[n + 1]) * 33;
+                if (v == 1) { s.T(pi + 2, 0); next += 11; }
+                else { s.T(pi + 2, 1); PutLarge(s, pi, v); next += 22; }
+                s.Fixed(c < 0 ? 1 : 0, 128);
+                pi = next;
+                if (++n == 16) return 1;
+                if (n >= eob) { s.T(pi, 0); return 1; }
+                s.T(pi, 1);
+            }
+        }
+
+        static void PutLarge(Sink s, int pi, int v)
+        {
+            if (v <= 4)
+            {
+                s.T(pi + 3, 0);
+                if (v == 2) s.T(pi + 4, 0); else { s.T(pi + 4, 1); s.T(pi + 5, v - 3); }
+            }
+            else if (v <= 10)
+            {
+                s.T(pi + 3, 1); s.T(pi + 6, 0);
+                if (v <= 6) { s.T(pi + 7, 0); s.Fixed(v - 5, 159); }
+                else { s.T(pi + 7, 1); s.Fixed((v - 7) >> 1, 165); s.Fixed((v - 7) & 1, 145); }
+            }
+            else
+            {
+                s.T(pi + 3, 1); s.T(pi + 6, 1);
+                int cat = v < 19 ? 0 : v < 35 ? 1 : v < 67 ? 2 : 3;
+                s.T(pi + 8, cat >> 1); s.T(pi + 9 + (cat >> 1), cat & 1);
+                int extra = v - 3 - (8 << cat); byte[] tab = Cat[cat];
+                for (int i = 0; i < tab.Length; i++) s.Fixed((extra >> (tab.Length - 1 - i)) & 1, tab[i]);
+            }
+        }
+
+        static void Fdct(byte[] src, int so, int stride, byte[] pred, int po, int[] o, int oo, int[] tmp)
+        {
+            for (int i = 0; i < 4; i++, so += stride, po += BPS)
+            {
+                int d0 = src[so] - pred[po], d1 = src[so + 1] - pred[po + 1], d2 = src[so + 2] - pred[po + 2], d3 = src[so + 3] - pred[po + 3];
+                int a = (d0 + d3) * 8, b = (d1 + d2) * 8, c = (d1 - d2) * 8, d = (d0 - d3) * 8;
+                tmp[i * 4] = a + b; tmp[i * 4 + 2] = a - b;
+                tmp[i * 4 + 1] = (c * 2217 + d * 5352 + 14500) >> 12;
+                tmp[i * 4 + 3] = (d * 2217 - c * 5352 + 7500) >> 12;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int a = tmp[i] + tmp[12 + i], b = tmp[4 + i] + tmp[8 + i], c = tmp[4 + i] - tmp[8 + i], d = tmp[i] - tmp[12 + i];
+                o[oo + i] = (a + b + 7) >> 4; o[oo + 8 + i] = (a - b + 7) >> 4;
+                o[oo + 4 + i] = ((c * 2217 + d * 5352 + 12000) >> 16) + (d != 0 ? 1 : 0);
+                o[oo + 12 + i] = (d * 2217 - c * 5352 + 51000) >> 16;
+            }
+        }
+
+        static void Fwht(int[] inp, int[] o, int[] tmp)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                int r = i * 64;
+                int a = (inp[r] + inp[r + 32]) << 2, d = (inp[r + 16] + inp[r + 48]) << 2;
+                int c = (inp[r + 16] - inp[r + 48]) << 2, b = (inp[r] - inp[r + 32]) << 2;
+                tmp[i * 4] = a + d + (a != 0 ? 1 : 0); tmp[i * 4 + 1] = b + c; tmp[i * 4 + 2] = b - c; tmp[i * 4 + 3] = a - d;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                int a = tmp[i] + tmp[8 + i], d = tmp[4 + i] + tmp[12 + i], c = tmp[4 + i] - tmp[12 + i], b = tmp[i] - tmp[8 + i];
+                int a2 = a + d, b2 = b + c, c2 = b - c, d2 = a - d;
+                o[i] = (a2 + (a2 < 0 ? 1 : 0) + 3) >> 3; o[4 + i] = (b2 + (b2 < 0 ? 1 : 0) + 3) >> 3;
+                o[8 + i] = (c2 + (c2 < 0 ? 1 : 0) + 3) >> 3; o[12 + i] = (d2 + (d2 < 0 ? 1 : 0) + 3) >> 3;
+            }
+        }
+
+        /// <summary>Quantises co[] into levels lv[] and replaces co[] with the dequantised values.</summary>
+        static void Quant(int[] co, int[] lv, int off, int first, int dqDc, int dqAc, int biasDc, int biasAc)
+        {
+            for (int i = first; i < 16; i++)
+            {
+                int q = i == 0 ? dqDc : dqAc, c = co[off + i];
+                int v = ((c < 0 ? -c : c) * 256 + q * (i == 0 ? biasDc : biasAc)) / (q * 256);
+                if (v > 2047) v = 2047;
+                if (c < 0) v = -v;
+                lv[off + i] = v; co[off + i] = v * q;
+            }
+        }
+
+        static long Sse(byte[] src, int so, int stride, byte[] yuv, int d, int size)
+        {
+            long e = 0;
+            for (int y = 0; y < size; y++, so += stride, d += BPS)
+                for (int x = 0; x < size; x++) { int t = src[so + x] - yuv[d + x]; e += t * t; }
+            return e;
+        }
+
+        static void CopyBlock(byte[] s, int so, int ss, byte[] d, int dp, int ds, int size)
+        { for (int y = 0; y < size; y++) Buffer.BlockCopy(s, so + y * ss, d, dp + y * ds, size); }
+
+        // Cost of signalling each mode (tree probabilities of key frames)
+        static double ModeCost16(int m)
+        {
+            double c = BitCost[256 - 145];
+            if (m == 1 || m == 3) return c + BitCost[256 - 156] + BitCost[128];
+            return c + BitCost[156] + BitCost[m == 2 ? 256 - 163 : 163];
+        }
+
+        static void PutBMode(BoolWriter bw, int pb, int m)
+        {
+            byte[] bp = WebpTables.BModesProba;
+            bw.Put(m != 0 ? 1 : 0, bp[pb]); if (m == 0) return;
+            bw.Put(m != 1 ? 1 : 0, bp[pb + 1]); if (m == 1) return;
+            bw.Put(m != 2 ? 1 : 0, bp[pb + 2]); if (m == 2) return;
+            bw.Put(m >= 6 ? 1 : 0, bp[pb + 3]);
+            if (m < 6) { bw.Put(m != 3 ? 1 : 0, bp[pb + 4]); if (m != 3) bw.Put(m != 4 ? 1 : 0, bp[pb + 5]); return; }
+            bw.Put(m != 6 ? 1 : 0, bp[pb + 6]); if (m == 6) return;
+            bw.Put(m != 7 ? 1 : 0, bp[pb + 7]); if (m == 7) return;
+            bw.Put(m != 8 ? 1 : 0, bp[pb + 8]);
+        }
+
+        static double BModeCost(int pb, int m)
+        {
+            byte[] bp = WebpTables.BModesProba;
+            int[] path = BPaths[m]; double c = 0;
+            for (int i = 0; i < path.Length; i += 2) { int p = bp[pb + path[i]]; c += BitCost[path[i + 1] == 0 ? p : 256 - p]; }
+            return c;
+        }
+
+        // (node, bit) pairs for every 4x4 mode
+        static readonly int[][] BPaths = {
+            new int[] { 0,0 }, new int[] { 0,1, 1,0 }, new int[] { 0,1, 1,1, 2,0 },
+            new int[] { 0,1, 1,1, 2,1, 3,0, 4,0 }, new int[] { 0,1, 1,1, 2,1, 3,0, 4,1, 5,0 }, new int[] { 0,1, 1,1, 2,1, 3,0, 4,1, 5,1 },
+            new int[] { 0,1, 1,1, 2,1, 3,1, 6,0 }, new int[] { 0,1, 1,1, 2,1, 3,1, 6,1, 7,0 },
+            new int[] { 0,1, 1,1, 2,1, 3,1, 6,1, 7,1, 8,0 }, new int[] { 0,1, 1,1, 2,1, 3,1, 6,1, 7,1, 8,1 } };
+
+        /// <summary>Loads the neighbouring reconstructed pixels exactly as the decoder does.</summary>
+        static void Borders(byte[] yuv, byte[] P, int off, int stride, int size, int mbx, int mby)
+        {
+            int x0 = mbx * size, y0 = mby * size;
+            for (int j = 0; j < size; j++) yuv[off + j * BPS - 1] = mbx > 0 ? P[(y0 + j) * stride + x0 - 1] : (byte)129;
+            if (mby > 0)
+            {
+                yuv[off - BPS - 1] = mbx > 0 ? P[(y0 - 1) * stride + x0 - 1] : (byte)129;
+                Buffer.BlockCopy(P, (y0 - 1) * stride + x0, yuv, off - BPS, size);
+            }
+            else for (int i = -1; i < size; i++) yuv[off - BPS + i] = 127;
+            if (size != 16) return;
+            for (int i = 0; i < 4; i++)
+                yuv[off - BPS + 16 + i] = mby == 0 ? (byte)127 : P[(y0 - 1) * stride + (x0 + 16 < stride ? x0 + 16 + i : x0 + 15)];
+            for (int k = 1; k <= 3; k++) for (int i = 0; i < 4; i++) yuv[off - BPS + 16 + i + 4 * k * BPS] = yuv[off - BPS + 16 + i];
+        }
+
+        sealed class Mb
+        {
+            public bool I4, Skip; public int YMode, UvMode; public byte[] Modes;
+            public short[] Lv; // 24 blocks of 16 levels + 16 Y2 levels
+        }
+
+        // non-zero flags of the neighbouring blocks: 4 Y, 2 U, 2 V, 1 Y2
+        const int NZ = 9;
+
+        static void PutResiduals(Sink s, Mb mb, int[] lv, int[] top, int to, int[] left)
+        {
+            if (!mb.I4) top[to + 8] = left[8] = PutBlock(s, 1, top[to + 8] + left[8], 0, lv, 384);
+            int first = mb.I4 ? 0 : 1, type = mb.I4 ? 3 : 0;
+            for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++)
+                    top[to + x] = left[y] = PutBlock(s, type, top[to + x] + left[y], first, lv, (y * 4 + x) * 16);
+            for (int ch = 0; ch < 4; ch += 2)
+                for (int y = 0; y < 2; y++)
+                    for (int x = 0; x < 2; x++)
+                        top[to + 4 + ch + x] = left[4 + ch + y] = PutBlock(s, 2, top[to + 4 + ch + x] + left[4 + ch + y], 0, lv, (16 + ch * 2 + y * 2 + x) * 16);
+        }
+
+        public static byte[] Encode(int[] argb, int w, int h, int quality, int effort, out byte[] alph)
+        {
+            double qf = (quality < 0 ? 0 : quality > 100 ? 100 : quality) / 100.0;
+            double lin = qf < 0.75 ? qf * (2.0 / 3.0) : 2 * qf - 1;
+            int q = Clip((int)(127 * (1 - Math.Pow(lin, 1.0 / 3.0)) + 0.5), 127);
+            int y1dc = WebpTables.DcTable[q], y1ac = WebpTables.AcTable[q];
+            int y2dc = WebpTables.DcTable[q] * 2, y2ac = Math.Max(8, (WebpTables.AcTable[q] * 101581) >> 16);
+            int uvdc = WebpTables.DcTable[Math.Min(q, 117)], uvac = y1ac;
+            double lambda = 0.03 * y1ac * y1ac;
+            bool tryI4 = effort > 1;
+
+            int mbw = (w + 15) >> 4, mbh = (h + 15) >> 4;
+            int ys = mbw * 16, uvs = mbw * 8;
+            byte[] sy, su, sv;
+            ToYuv(argb, w, h, ys, mbh * 16, out sy, out su, out sv);
+            byte[] ry = new byte[sy.Length], ru = new byte[su.Length], rv = new byte[sv.Length];
+
+            byte[] yuv = new byte[BPS * 17 + BPS * 9], best16 = new byte[256], best4 = new byte[16], best4All = new byte[256];
+            byte[] bestU = new byte[64], bestV = new byte[64];
+            int[] co = new int[400], lv = new int[400], tmp = new int[16], dc = new int[16], y2 = new int[16];
+            int[] bestLv = new int[400], lv4 = new int[400];
+            int[] top = new int[mbw * NZ], left = new int[NZ], nzT = new int[4], nzL = new int[4];
+            int[] intraT = new int[4 * mbw], intraL = new int[4];
+            Mb[] mbs = new Mb[mbw * mbh];
+            Sink cost = new Sink(); cost.P = WebpTables.CoeffsProba0;
+
+            for (int mby = 0; mby < mbh; mby++)
+            {
+                Array.Clear(left, 0, NZ); Array.Clear(intraL, 0, 4);
+                for (int mbx = 0; mbx < mbw; mbx++)
+                {
+                    Mb mb = new Mb(); mbs[mby * mbw + mbx] = mb;
+                    int to = mbx * NZ;
+                    int src = mby * 16 * ys + mbx * 16;
+                    Borders(yuv, ry, YOFF, ys, 16, mbx, mby);
+                    Borders(yuv, ru, UOFF, uvs, 8, mbx, mby);
+                    Borders(yuv, rv, VOFF, uvs, 8, mbx, mby);
+
+                    // ---- 16x16 luma
+                    double score16 = double.MaxValue;
+                    for (int m = 0; m < 4; m++)
+                    {
+                        Pred16(yuv, YOFF, m, mbx, mby);
+                        for (int b = 0; b < 16; b++)
+                        {
+                            int bx = (b & 3) * 4, by = (b >> 2) * 4;
+                            Fdct(sy, src + by * ys + bx, ys, yuv, YOFF + by * BPS + bx, co, b * 16, tmp);
+                            dc[b] = co[b * 16];
+                        }
+                        Fwht(co, y2, tmp);
+                        Quant(y2, lv, 0, 0, y2dc, y2ac, 96, 108);
+                        Array.Copy(lv, 0, lv, 384, 16);
+                        Wht(y2, co, tmp);
+                        for (int b = 0; b < 16; b++)
+                        {
+                            Quant(co, lv, b * 16, 1, y1dc, y1ac, 96, 110);
+                            lv[b * 16] = 0;
+                            Idct(co, b * 16, yuv, YOFF + (b >> 2) * 4 * BPS + (b & 3) * 4, tmp);
+                        }
+                        cost.Cost = ModeCost16(m);
+                        PutBlock(cost, 1, top[to + 8] + left[8], 0, lv, 384);
+                        for (int i = 0; i < 4; i++) { nzT[i] = top[to + i]; nzL[i] = left[i]; }
+                        for (int b = 0; b < 16; b++) nzT[b & 3] = nzL[b >> 2] = PutBlock(cost, 0, nzT[b & 3] + nzL[b >> 2], 1, lv, b * 16);
+                        double score = Sse(sy, src, ys, yuv, YOFF, 16) + lambda * cost.Cost;
+                        if (score < score16)
+                        {
+                            score16 = score; mb.YMode = m;
+                            CopyBlock(yuv, YOFF, BPS, best16, 0, 16, 16);
+                            Array.Copy(lv, 0, bestLv, 0, 256); Array.Copy(lv, 384, bestLv, 384, 16);
+                        }
+                    }
+
+                    // ---- 4x4 luma
+                    if (tryI4)
+                    {
+                        double score4 = lambda * BitCost[145];
+                        byte[] modes = new byte[16];
+                        for (int i = 0; i < 4; i++) { nzT[i] = top[to + i]; nzL[i] = left[i]; }
+                        for (int b = 0; b < 16 && score4 < score16; b++)
+                        {
+                            int bx = b & 3, by = b >> 2;
+                            int d = YOFF + by * 4 * BPS + bx * 4, so = src + by * 4 * ys + bx * 4;
+                            int above = by > 0 ? modes[b - 4] : intraT[4 * mbx + bx];
+                            int before = bx > 0 ? modes[b - 1] : intraL[by];
+                            int pb = (above * 10 + before) * 9;
+                            double bestB = double.MaxValue; int bestNz = 0;
+                            for (int m = 0; m < 10; m++)
+                            {
+                                Pred4(yuv, d, m);
+                                Fdct(sy, so, ys, yuv, d, co, b * 16, tmp);
+                                Quant(co, lv, b * 16, 0, y1dc, y1ac, 96, 110);
+                                Idct(co, b * 16, yuv, d, tmp);
+                                cost.Cost = BModeCost(pb, m);
+                                int nz = PutBlock(cost, 3, nzT[bx] + nzL[by], 0, lv, b * 16);
+                                double score = Sse(sy, so, ys, yuv, d, 4) + lambda * cost.Cost;
+                                if (score < bestB)
+                                {
+                                    bestB = score; bestNz = nz; modes[b] = (byte)m;
+                                    CopyBlock(yuv, d, BPS, best4, 0, 4, 4);
+                                    Array.Copy(lv, b * 16, lv4, b * 16, 16);
+                                }
+                            }
+                            CopyBlock(best4, 0, 4, yuv, d, BPS, 4);
+                            nzT[bx] = nzL[by] = bestNz;
+                            score4 += bestB;
+                        }
+                        if (score4 < score16) { mb.I4 = true; mb.Modes = modes; CopyBlock(yuv, YOFF, BPS, best4All, 0, 16, 16); }
+                    }
+                    if (mb.I4) Array.Copy(lv4, 0, bestLv, 0, 256);
+                    CopyBlock(mb.I4 ? best4All : best16, 0, 16, ry, src, ys, 16);
+                    for (int i = 0; i < 4; i++)
+                    {
+                        intraT[4 * mbx + i] = mb.I4 ? mb.Modes[12 + i] : mb.YMode;
+                        intraL[i] = mb.I4 ? mb.Modes[i * 4 + 3] : mb.YMode;
+                    }
+
+                    // ---- chroma
+                    int cs = mby * 8 * uvs + mbx * 8;
+                    double scoreUv = double.MaxValue;
+                    for (int m = 0; m < 4; m++)
+                    {
+                        Pred8(yuv, UOFF, m, mbx, mby); Pred8(yuv, VOFF, m, mbx, mby);
+                        cost.Cost = BitCost[m == 0 ? 142 : 256 - 142] + (m == 0 ? 0 : m == 2 ? BitCost[114] : BitCost[256 - 114] + BitCost[m == 1 ? 256 - 183 : 183]);
+                        for (int b = 0; b < 8; b++)
+                        {
+                            int o = ((b >> 1) & 1) * 4, x = (b & 1) * 4, bi = (16 + b) * 16;
+                            int d = (b < 4 ? UOFF : VOFF) + o * BPS + x;
+                            Fdct(b < 4 ? su : sv, cs + o * uvs + x, uvs, yuv, d, co, bi, tmp);
+                            Quant(co, lv, bi, 0, uvdc, uvac, 110, 115);
+                            Idct(co, bi, yuv, d, tmp);
+                        }
+                        for (int ch = 0; ch < 4; ch += 2)
+                        {
+                            nzT[0] = top[to + 4 + ch]; nzT[1] = top[to + 5 + ch]; nzL[0] = left[4 + ch]; nzL[1] = left[5 + ch];
+                            for (int b = 0; b < 4; b++) nzT[b & 1] = nzL[b >> 1] = PutBlock(cost, 2, nzT[b & 1] + nzL[b >> 1], 0, lv, (16 + ch * 2 + b) * 16);
+                        }
+                        double score = Sse(su, cs, uvs, yuv, UOFF, 8) + Sse(sv, cs, uvs, yuv, VOFF, 8) + lambda * cost.Cost;
+                        if (score < scoreUv)
+                        {
+                            scoreUv = score; mb.UvMode = m;
+                            CopyBlock(yuv, UOFF, BPS, bestU, 0, 8, 8); CopyBlock(yuv, VOFF, BPS, bestV, 0, 8, 8);
+                            Array.Copy(lv, 256, bestLv, 256, 128);
+                        }
+                    }
+                    CopyBlock(bestU, 0, 8, ru, cs, uvs, 8); CopyBlock(bestV, 0, 8, rv, cs, uvs, 8);
+
+                    // ---- keep levels, update contexts
+                    mb.Skip = true;
+                    int count = mb.I4 ? 384 : 400;
+                    for (int i = 0; i < count; i++) if (bestLv[i] != 0) { mb.Skip = false; break; }
+                    if (!mb.Skip)
+                    {
+                        mb.Lv = new short[count];
+                        for (int i = 0; i < count; i++) mb.Lv[i] = (short)bestLv[i];
+                        cost.Cost = 0;
+                        PutResiduals(cost, mb, bestLv, top, to, left);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < 8; i++) top[to + i] = left[i] = 0;
+                        if (!mb.I4) top[to + 8] = left[8] = 0;
+                    }
+                }
+            }
+
+            // ---- pass 1: gather statistics, pass 2: write tokens
+            int skipped = 0; foreach (Mb mb in mbs) if (mb.Skip) skipped++;
+            int skipP = Math.Max(1, Math.Min(255, (mbs.Length - skipped) * 256 / mbs.Length));
+            Sink stats = new Sink(); stats.Count = new int[1056 * 2];
+            EmitTokens(stats, mbs, mbw, lv);
+            byte[] probs = new byte[1056]; bool[] update = new bool[1056];
+            for (int i = 0; i < 1056; i++)
+            {
+                int c0 = stats.Count[i * 2], c1 = stats.Count[i * 2 + 1];
+                int old = WebpTables.CoeffsProba0[i], up = WebpTables.CoeffsUpdateProba[i];
+                probs[i] = (byte)old;
+                if (c0 + c1 == 0) continue;
+                int np = Math.Max(1, Math.Min(255, (int)((c0 * 256L + (c0 + c1) / 2) / (c0 + c1))));
+                double keep = c0 * BitCost[old] + c1 * BitCost[256 - old] + BitCost[up];
+                double change = c0 * BitCost[np] + c1 * BitCost[256 - np] + BitCost[256 - up] + 8;
+                if (change < keep) { probs[i] = (byte)np; update[i] = true; }
+            }
+            Sink tokens = new Sink(); tokens.P = probs; tokens.Out = new BoolWriter();
+            EmitTokens(tokens, mbs, mbw, lv);
+
+            // ---- first partition: frame header and modes
+            BoolWriter bw = new BoolWriter();
+            bw.Bits(0, 2);                       // colour space, clamping
+            bw.Bits(0, 1);                       // no segments
+            bw.Bits(0, 1);                       // normal loop filter
+            bw.Bits(Math.Min(63, q * 3 / 8), 6); // filter level
+            bw.Bits(0, 3);                       // sharpness
+            bw.Bits(0, 1);                       // no filter deltas
+            bw.Bits(0, 2);                       // one token partition
+            bw.Bits(q, 7);
+            bw.Bits(0, 5);                       // no quantiser deltas
+            bw.Bits(0, 1);                       // refresh entropy probs
+            for (int i = 0; i < 1056; i++)
+            {
+                bw.Put(update[i] ? 1 : 0, WebpTables.CoeffsUpdateProba[i]);
+                if (update[i]) bw.Bits(probs[i], 8);
+            }
+            bw.Bits(1, 1); bw.Bits(skipP, 8);
+            intraT = new int[4 * mbw];
+            for (int mby = 0; mby < mbh; mby++)
+            {
+                Array.Clear(intraL, 0, 4);
+                for (int mbx = 0; mbx < mbw; mbx++)
+                {
+                    Mb mb = mbs[mby * mbw + mbx];
+                    bw.Put(mb.Skip ? 1 : 0, skipP);
+                    bw.Put(mb.I4 ? 0 : 1, 145);
+                    if (!mb.I4)
+                    {
+                        int m = mb.YMode; bool th = m == 1 || m == 3;
+                        bw.Put(th ? 1 : 0, 156);
+                        if (th) bw.Put(m == 1 ? 1 : 0, 128); else bw.Put(m == 2 ? 1 : 0, 163);
+                        for (int i = 0; i < 4; i++) intraT[4 * mbx + i] = intraL[i] = m;
+                    }
+                    else
+                        for (int y = 0; y < 4; y++)
+                            for (int x = 0; x < 4; x++)
+                            {
+                                int m = mb.Modes[y * 4 + x];
+                                PutBMode(bw, (intraT[4 * mbx + x] * 10 + intraL[y]) * 9, m);
+                                intraT[4 * mbx + x] = intraL[y] = m;
+                            }
+                    int u = mb.UvMode;
+                    bw.Put(u != 0 ? 1 : 0, 142);
+                    if (u != 0) { bw.Put(u != 2 ? 1 : 0, 114); if (u != 2) bw.Put(u == 1 ? 1 : 0, 183); }
+                }
+            }
+
+            byte[] first = bw.Finish(), data = tokens.Out.Finish();
+            if (first.Length >= (1 << 19)) throw new InvalidOperationException("Image too large for lossy WebP; use lossless or resize it.");
+            byte[] r = new byte[10 + first.Length + data.Length];
+            int tag = (1 << 4) | (first.Length << 5); // key frame, shown
+            r[0] = (byte)tag; r[1] = (byte)(tag >> 8); r[2] = (byte)(tag >> 16);
+            r[3] = 0x9d; r[4] = 0x01; r[5] = 0x2a;
+            r[6] = (byte)w; r[7] = (byte)(w >> 8); r[8] = (byte)h; r[9] = (byte)(h >> 8);
+            Buffer.BlockCopy(first, 0, r, 10, first.Length);
+            Buffer.BlockCopy(data, 0, r, 10 + first.Length, data.Length);
+
+            alph = EncodeAlpha(argb, w, h, effort);
+            return r;
+        }
+
+        static void EmitTokens(Sink s, Mb[] mbs, int mbw, int[] lv)
+        {
+            int[] top = new int[mbw * NZ], left = new int[NZ];
+            for (int i = 0; i < mbs.Length; i++)
+            {
+                Mb mb = mbs[i]; int mbx = i % mbw, to = mbx * NZ;
+                if (mbx == 0) Array.Clear(left, 0, NZ);
+                if (mb.Skip)
+                {
+                    for (int k = 0; k < 8; k++) top[to + k] = left[k] = 0;
+                    if (!mb.I4) top[to + 8] = left[8] = 0;
+                    continue;
+                }
+                for (int k = 0; k < mb.Lv.Length; k++) lv[k] = mb.Lv[k];
+                PutResiduals(s, mb, lv, top, to, left);
+            }
+        }
+
+        /// <summary>ALPH chunk payload, or null when the image is fully opaque.</summary>
+        static byte[] EncodeAlpha(int[] argb, int w, int h, int effort)
+        {
+            bool any = false;
+            for (int i = 0; i < argb.Length; i++) if (((uint)argb[i] >> 24) != 255) { any = true; break; }
+            if (!any) return null;
+            int[] g = new int[w * h];
+            for (int i = 0; i < g.Length; i++) g[i] = unchecked((int)0xff000000) | (int)(((uint)argb[i] >> 24) << 8);
+            bool unused;
+            byte[] ll = WebpVp8lEnc.Encode(g, w, h, effort, out unused);
+            const int header = 5; // the alpha stream is VP8L without its header
+            bool packed = ll.Length - header < g.Length;
+            byte[] r = new byte[1 + (packed ? ll.Length - header : g.Length)];
+            if (packed) { r[0] = 1; Buffer.BlockCopy(ll, header, r, 1, r.Length - 1); }
+            else for (int i = 0; i < g.Length; i++) r[1 + i] = (byte)((uint)argb[i] >> 24);
+            return r;
+        }
+
+        /// <summary>BT.601 studio range 4:2:0, edges replicated to whole macroblocks.
+        /// Chroma is weighted by alpha so hidden colours do not bleed into visible ones.</summary>
+        static void ToYuv(int[] argb, int w, int h, int ys, int yh, out byte[] Y, out byte[] U, out byte[] V)
+        {
+            Y = new byte[ys * yh]; U = new byte[ys / 2 * (yh / 2)]; V = new byte[U.Length];
+            for (int y = 0; y < yh; y++)
+                for (int x = 0; x < ys; x++)
+                {
+                    int p = argb[Math.Min(y, h - 1) * w + Math.Min(x, w - 1)];
+                    Y[y * ys + x] = (byte)((16839 * ((p >> 16) & 255) + 33059 * ((p >> 8) & 255) + 6420 * (p & 255) + 32768 + (16 << 16)) >> 16);
+                }
+            for (int y = 0; y < yh / 2; y++)
+                for (int x = 0; x < ys / 2; x++)
+                {
+                    int r = 0, g = 0, b = 0, sum = 0;
+                    for (int pass = 0; pass < 2 && sum == 0; pass++)
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int p = argb[Math.Min(2 * y + (k >> 1), h - 1) * w + Math.Min(2 * x + (k & 1), w - 1)];
+                            int a = pass == 0 ? (int)((uint)p >> 24) : 1;
+                            r += a * ((p >> 16) & 255); g += a * ((p >> 8) & 255); b += a * (p & 255); sum += a;
+                        }
+                    r = (r * 4 + sum / 2) / sum; g = (g * 4 + sum / 2) / sum; b = (b * 4 + sum / 2) / sum;
+                    U[y * (ys / 2) + x] = C8((-9719 * r - 19081 * g + 28800 * b + (128 << 18) + (1 << 17)) >> 18);
+                    V[y * (ys / 2) + x] = C8((28800 * r - 24116 * g - 4684 * b + (128 << 18) + (1 << 17)) >> 18);
+                }
         }
     }
 
